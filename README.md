@@ -22,9 +22,9 @@ while solving various problems a developer may face among:
    - Optional Linux sudo elevation compatible with CPython, PyInstaller & Nuitka
    - Optional heartbeat for command execution
 
-It is compatible with Python 2.7+, tested up to Python 3.13 (backports some newer functionality to Python 3.5) and is tested on Linux, Windows and MacOS.
+It is compatible with Python 3.6+, tested up to Python 3.14 and is tested on Linux, Windows and MacOS.  
+Python 2.7 to 3.5 users should stay on the 1.7.x releases.
 It is also compatible with PyPy Python implementation.
-...and yes, keeping Python 2.7 compatibility has proven to be quite challenging.
 
 ## command_runner
 
@@ -238,8 +238,6 @@ exit_code, output = command_runner('dir', stdout='/tmp/stdout.log', stderr='/tmp
 
   - Queue(s) will be filled up by command_runner.
   - In order to keep your program "live", we'll use the threaded version of command_runner which is basically the same except it returns a future result instead of a tuple.
-  - Note: With all the best will, there's no good way to achieve this under Python 2.7 without using more queues, so the threaded version is only compatible with Python 3.3+.
-  - For Python 2.7, you must create your thread and queue reader yourself (see footnote for a Python 2.7 compatible example).
   - Threaded command_runner plus queue example:
 
 ```python
@@ -485,51 +483,6 @@ It also uses the following standard arguments:
 
 **Note that ALL other subprocess.Popen arguments are supported, since they are directly passed to subprocess.**
 
-
-### command_runner Python 2.7 compatible queue reader
-
-The following example is a Python 2.7 compatible threaded implementation that reads stdout / stderr queue in a thread.
-This only exists for compatibility reasons.
-
-```python
-import queue
-import threading
-from command_runner import command_runner
-
-def read_queue(output_queue):
-    """
-    Read the queue as thread
-    Our problem here is that the thread can live forever if we don't check a global value, which is...well ugly
-    """
-    stream_output = ""
-    read_queue = True
-    while read_queue:
-        try:
-            line = output_queue.get(timeout=1)
-        except queue.Empty:
-            pass
-        else:
-            # The queue reading can be stopped once 'None' is received.
-            if line is None:
-                read_queue = False
-            else:
-                stream_output += line
-                # ADD YOUR LIVE CODE HERE
-
-
-# Create a new queue that command_runner will fill up
-output_queue = queue.Queue()
-
-# Create a thread of read_queue() in order to read the queue while command_runner executes the command
-read_thread = threading.Thread(
-    target=read_queue, args=(output_queue)
-)
-read_thread.daemon = True  # thread dies with the program
-read_thread.start()
-
-# Launch command_runner, which will be blocking. Your live code goes directly into the threaded function
-exit_code, output = command_runner('ping 127.0.0.1', stdout=output_queue, method='poller')
-```
 
 # UAC Elevation / sudo elevation
 

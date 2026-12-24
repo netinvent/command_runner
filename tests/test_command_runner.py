@@ -18,7 +18,7 @@ __intname__ = "command_runner_tests"
 __author__ = "Orsiris de Jong"
 __copyright__ = "Copyright (C) 2015-2026 Orsiris de Jong"
 __licence__ = "BSD 3 Clause"
-__build__ = "2026060301"
+__build__ = "2026122401"
 
 
 import sys
@@ -37,23 +37,14 @@ import psutil
 
 try:
     from command_runner import command_runner, command_runner_threaded, deferred_command
-except ImportError:  # would be ModuleNotFoundError in Python 3+
+except ImportError:
     # In case we run tests without actually having installed command_runner
     sys.path.insert(0, os.path.abspath(os.path.join(__file__, os.pardir, os.pardir)))
     from command_runner import command_runner, command_runner_threaded, deferred_command
 
-# Python 2.7 compat where datetime.now() does not have .timestamp() method
-if sys.version_info[0] < 3 or sys.version_info[1] < 4:
-    # python version < 3.3
-    import time
 
-    def timestamp(date):
-        return time.mktime(date.timetuple())
-
-else:
-
-    def timestamp(date):
-        return date.timestamp()
+def timestamp(date):
+    return date.timestamp()
 
 
 # We need a logging unit here
@@ -292,13 +283,8 @@ def test_file_output():
             stdout_filename
         ), "Log file does not exist with method {}".format(method)
 
-        # We don't have encoding argument in Python 2, yet we need it for PyPy
-        if sys.version_info[0] < 3:
-            with open(stdout_filename, "r") as file_handle:
-                output = file_handle.read()
-        else:
-            with open(stdout_filename, "r", encoding=ENCODING) as file_handle:
-                output = file_handle.read()
+        with open(stdout_filename, "r", encoding=ENCODING) as file_handle:
+            output = file_handle.read()
 
         assert os.path.isfile(
             stderr_filename
@@ -382,13 +368,8 @@ def test_read_file():
     This is a random failure detection test
     """
 
-    # We don't have encoding argument in Python 2, yet we need it for PyPy
-    if sys.version_info[0] < 3:
-        with open(TEST_FILENAME, "r") as file:
-            file_content = file.read()
-    else:
-        with open(TEST_FILENAME, "r", encoding=ENCODING) as file:
-            file_content = file.read()
+    with open(TEST_FILENAME, "r", encoding=ENCODING) as file:
+        file_content = file.read()
     for method in methods:
         # pypy is quite slow with poller method on github actions.
         # Lets lower rounds
@@ -429,26 +410,16 @@ def test_stop_on_argument():
         print("method={}".format(method))
         exit_code, output = command_runner(PING_CMD, stop_on=stop_on, method=method)
 
-        # On github actions only with Python 2.7.18, we sometimes get -251 failed because of OS: [Error 5] Access is denied
-        # when os.kill(pid) is called in kill_childs_mod
-        # On my windows platform using the same Python version, it works...
-        # well nothing I can debug on github actions
-        if running_on_github_actions() and os.name == "nt" and sys.version_info[0] < 3:
-            assert exit_code in [
-                -253,
-                -251,
-            ], "Not as expected, we should get a permission error on github actions windows platform"
-        else:
-            assert (
-                exit_code == -251
-            ), "Monitor mode should have been stopped by stop_on with exit_code -251. method={}, exit_code: {}, output: {}".format(
-                method, exit_code, output
-            )
-            assert (
-                re.match(expected_output_regex, output, re.MULTILINE) is not None
-            ), "stop_on output is bogus. method={}, exit_code: {}, output: {}".format(
-                method, exit_code, output
-            )
+        assert (
+            exit_code == -251
+        ), "Monitor mode should have been stopped by stop_on with exit_code -251. method={}, exit_code: {}, output: {}".format(
+            method, exit_code, output
+        )
+        assert (
+            re.match(expected_output_regex, output, re.MULTILINE) is not None
+        ), "stop_on output is bogus. method={}, exit_code: {}, output: {}".format(
+            method, exit_code, output
+        )
 
 
 def test_process_callback():
@@ -514,10 +485,6 @@ def test_queue_output():
     Thread command runner and get it's output queue
     """
 
-    if sys.version_info[0] < 3:
-        print("Queue test uses concurrent futures. Won't run on python 2.7, sorry.")
-        return
-
     # pypy is quite slow with poller method on github actions.
     # Lets lower rounds
     max_rounds = 100 if is_pypy() else 1000
@@ -579,7 +546,7 @@ def test_queue_output():
 
 def test_queue_non_threaded_command_runner():
     """
-    Test case for Python 2.7 without proper threading return values
+    Test queue output when the caller handles its own reader thread instead of using command_runner_threaded
     """
 
     def read_queue(output_queue, stream_output):
@@ -640,10 +607,6 @@ def test_double_queue_threaded_stop():
     """
     Use both stdout and stderr queues and make them stop
     """
-
-    if sys.version_info[0] < 3:
-        print("Queue test uses concurrent futures. Won't run on python 2.7, sorry.")
-        return
 
     stdout_queue = queue.Queue()
     stderr_queue = queue.Queue()
@@ -853,10 +816,6 @@ def test_no_close_queues():
     """
     Test no_close_queues
     """
-
-    if sys.version_info[0] < 3:
-        print("Queue test uses concurrent futures. Won't run on python 2.7, sorry.")
-        return
 
     stdout_queue = queue.Queue()
     stderr_queue = queue.Queue()

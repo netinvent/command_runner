@@ -6,15 +6,14 @@
 
 __intname__ = "command_runner.setup"
 __author__ = "Orsiris de Jong"
-__copyright__ = "Copyright (C) 2021-2025 Orsiris de Jong for NetInvent"
+__copyright__ = "Copyright (C) 2021-2026 Orsiris de Jong for NetInvent"
 __licence__ = "BSD 3 Clause"
-__build__ = "2022092801"
+__build__ = "2026122401"
 
 
 PACKAGE_NAME = "command_runner"
 DESCRIPTION = "Platform agnostic command and shell execution tool, also allows UAC/sudo privilege elevation"
 
-import sys
 import os
 
 import pkg_resources
@@ -23,22 +22,8 @@ import setuptools
 
 def _read_file(filename):
     here = os.path.abspath(os.path.dirname(__file__))
-    if sys.version_info[0] < 3:
-        # With python 2.7, open has no encoding parameter, resulting in TypeError
-        # Fix with io.open (slow but works)
-        from io import open as io_open
-
-        try:
-            with io_open(
-                os.path.join(here, filename), "r", encoding="utf-8"
-            ) as file_handle:
-                return file_handle.read()
-        except IOError:
-            # Ugly fix for missing requirements.txt file when installing via pip under Python 2
-            return "psutil\n"
-    else:
-        with open(os.path.join(here, filename), "r", encoding="utf-8") as file_handle:
-            return file_handle.read()
+    with open(os.path.join(here, filename), "r", encoding="utf-8") as file_handle:
+        return file_handle.read()
 
 
 def get_metadata(package_file):
@@ -100,6 +85,7 @@ setuptools.setup(
         "Topic :: System :: Shells",
         "Programming Language :: Python",
         "Programming Language :: Python :: 3",
+        "Programming Language :: Python :: 3 :: Only",
         "Programming Language :: Python :: Implementation :: CPython",
         "Programming Language :: Python :: Implementation :: PyPy",
         "Operating System :: POSIX :: Linux",
@@ -128,5 +114,5 @@ setuptools.setup(
     ],
     long_description=long_description,
     long_description_content_type="text/markdown",
-    python_requires=">=2.7",
+    python_requires=">=3.6",
 )
