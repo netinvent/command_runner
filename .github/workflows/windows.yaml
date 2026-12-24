@@ -1,9 +1,6 @@
 name: windows-tests
 
 # Remember kids, the default shell here is Powershell
-# Don't run with python 3.3 as using python -m to run flake8 or pytest will fail.
-# Hence, without python -m, pytest will not have it's PYTHONPATH set to current dir and imports will fail
-# Don't run with python 3.4 as github cannot install it (pip install --upgrade pip fails)
 
 on: [push, pull_request]
 
@@ -14,8 +11,6 @@ jobs:
     strategy:
       matrix:
         os: [windows-latest]
-        # As of 2023/08/30, we have removed python 2.7 since github actions won't provide it anymore
-        # As of 2024/09/15, we have removed python 3.5 since we cannot gather the dependencies anymore
         # As of 2026/06/03, we have remove pypy-3.6-3.8 since they don't build psutil anymore
         python-version: [3.6, 3.7, 3.8, 3.9, "3.10", "3.11", "3.12", "3.13", "3.14", 'pypy-3.10', 'pypy-3.11']
 

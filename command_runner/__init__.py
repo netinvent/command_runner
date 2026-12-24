@@ -14,24 +14,26 @@ Versioning semantics:
 
 """
 
-# python 2.7 compat fixes so all strings are considered unicode
-from __future__ import unicode_literals
-
 __intname__ = "command_runner"
 __author__ = "Orsiris de Jong"
 __copyright__ = "Copyright (C) 2015-2026 Orsiris de Jong for NetInvent"
 __licence__ = "BSD 3 Clause"
-__version__ = "1.7.6"
-__build__ = "2026051801"
-__compat__ = "python2.7+"
+__version__ = "2.0.0.dev0"
+__build__ = "2026122401"
+__compat__ = "python3.6+"
 
 import os
+import queue
 import shlex
 import subprocess
 import sys
+import threading
+from concurrent.futures import Future
 from datetime import datetime
+from functools import wraps
 from logging import getLogger
 from time import sleep
+from typing import Union, Optional, List, Tuple, Any, Callable
 
 # Avoid checking os type numerous times
 os_name = os.name
@@ -80,7 +82,7 @@ except (ImportError, AttributeError):
         IOPRIO_CLASS_RT = 1
 
 
-# Python 2.7 does not have priorities defined in subprocess module, but psutil has
+# Python < 3.7 does not have priorities defined in subprocess module, but psutil has
 # Since Windows and Linux use different possible values, let's simplify things by
 # allowing 5 process priorities: verylow (idle), low, normal, high, rt
 # and 3 process io priorities: low, normal, high
@@ -122,80 +124,7 @@ try:
 except ImportError:
     pass
 
-# Python 2.7 compat fixes (queue was Queue)
-try:
-    import queue
-except ImportError:
-    import Queue as queue
-import threading
-
-# Python 2.7 compat fixes (missing typing)
-try:
-    from typing import Union, Optional, List, Tuple, Any, Callable
-except ImportError:
-    pass
-
-# Python 2.7 compat fixes (no concurrent futures)
-try:
-    from concurrent.futures import Future
-    from functools import wraps
-except ImportError:
-    # Python 2.7 just won't have concurrent.futures, so we just declare threaded and wraps in order to
-    # avoid NameError
-    def threaded(fn):
-        """
-        Simple placeholder for python 2.7
-        """
-        return fn
-
-    def wraps(fn):
-        """
-        Simple placeholder for python 2.7
-        """
-        return fn
-
-
-# Python 2.7 compat fixes (no FileNotFoundError class)
-try:
-    # pylint: disable=E0601 (used-before-assignment)
-    FileNotFoundError
-except NameError:
-    # pylint: disable=W0622 (redefined-builtin)
-    FileNotFoundError = IOError
-
-# python <= 3.3 compat fixes (missing TimeoutExpired class)
-try:
-    TimeoutExpired = subprocess.TimeoutExpired
-except AttributeError:
-
-    class TimeoutExpired(BaseException):
-        """
-        Basic redeclaration when subprocess.TimeoutExpired does not exist, python <= 3.3
-        """
-
-        def __init__(self, cmd, timeout, output=None, stderr=None, *args, **kwargs):
-            self.cmd = cmd
-            self.timeout = timeout
-            self.output = output
-            self.stderr = stderr
-            try:
-                super().__init__(*args, **kwargs)
-            except TypeError:
-                # python 2.7 needs super(Baseclass, self)
-                super(BaseException, self).__init__(*args, **kwargs)
-
-        def __str__(self):
-            return "Command '%s' timed out after %s seconds" % (self.cmd, self.timeout)
-
-        @property
-        def stdout(self):
-            return self.output
-
-        @stdout.setter
-        def stdout(self, value):
-            # There's no obvious reason to set this, but allow it anyway so
-            # .stdout is a transparent alias for .output
-            self.output = value
+TimeoutExpired = subprocess.TimeoutExpired
 
 
 class InterruptGetOutput(BaseException):
@@ -205,11 +134,7 @@ class InterruptGetOutput(BaseException):
 
     def __init__(self, output, *args, **kwargs):
         self._output = output
-        try:
-            super().__init__(*args, **kwargs)
-        except TypeError:
-            # python 2.7 needs super(Baseclass, self)
-            super(BaseException, self).__init__(*args, **kwargs)
+        super().__init__(*args, **kwargs)
 
     @property
     def output(self):
@@ -221,35 +146,11 @@ class KbdInterruptGetOutput(InterruptGetOutput):
     Make sure we get the current output when KeyboardInterrupt is made
     """
 
-    def __init__(self, output, *args, **kwargs):
-        self._output = output
-        try:
-            super().__init__(*args, **kwargs)
-        except TypeError:
-            # python 2.7 needs super(Baseclass, self)
-            super(InterruptGetOutput, self).__init__(*args, **kwargs)
-
-    @property
-    def output(self):
-        return self._output
-
 
 class StopOnInterrupt(InterruptGetOutput):
     """
     Make sure we get the current output when optional stop_on function execution returns True
     """
-
-    def __init__(self, output, *args, **kwargs):
-        self._output = output
-        try:
-            super().__init__(*args, **kwargs)
-        except TypeError:
-            # python 2.7 needs super(Baseclass, self)
-            super(InterruptGetOutput, self).__init__(*args, **kwargs)
-
-    @property
-    def output(self):
-        return self._output
 
 
 ### BEGIN DIRECT IMPORT FROM ofunctions.threading
@@ -278,7 +179,6 @@ def call_with_future(fn, future, args, kwargs):
         future.set_exception(exc)
 
 
-# pylint: disable=E0102 (function-redefined)
 def threaded(fn):
     """
     @threaded wrapper in order to thread any function
@@ -398,7 +298,6 @@ def to_encoding(
     if not encoding:
         return process_output
 
-    # Compatibility for earlier Python versions where Popen has no 'encoding' nor 'errors' arguments
     if isinstance(process_output, bytes):
         try:
             process_output = process_output.decode(encoding, errors=errors)
@@ -510,7 +409,7 @@ def kill_childs_mod(
             except OSError as exc:
                 if os_name == "nt":
                     # We'll do an ugly hack since os.kill() has some pretty big caveats on Windows
-                    # especially for Python 2.7 where we can get Access Denied
+                    # where we can get Access Denied
                     os.system("taskkill /F /pid {}".format(pid))
                 else:
                     logger.error(
@@ -592,7 +491,7 @@ def command_runner(
 
     # Choose default encoding when none set
     # cp437 encoding assures we catch most special characters from cmd.exe
-    # Unless encoding=False in which case nothing gets encoded except Exceptions and logger strings for Python 2
+    # Unless encoding=False in which case nothing gets encoded except Exceptions
     error_encoding = "cp437" if os_name == "nt" else "utf-8"
     if encoding is None:
         encoding = error_encoding
@@ -612,12 +511,7 @@ def command_runner(
     universal_newlines = kwargs.pop("universal_newlines", False)
     creationflags = kwargs.pop("creationflags", 0)
     # subprocess.CREATE_NO_WINDOW was added in Python 3.7 for Windows OS only
-    if (
-        windows_no_window
-        and sys.version_info[0] >= 3
-        and sys.version_info[1] >= 7
-        and os_name == "nt"
-    ):
+    if windows_no_window and sys.version_info >= (3, 7) and os_name == "nt":
         # Disable the following pylint error since the code also runs on nt platform, but
         # triggers an error on Unix
         # pylint: disable=E1101
@@ -643,11 +537,7 @@ def command_runner(
         _stdout = open(stdout, "wb")
         stdout_destination = "file"
     elif stdout is False:
-        # Python 2.7 does not have subprocess.DEVNULL, hence we need to use a file descriptor
-        try:
-            _stdout = subprocess.DEVNULL
-        except AttributeError:
-            _stdout = PIPE
+        _stdout = subprocess.DEVNULL
         stdout_destination = None
     else:
         # We will send anything to given stdout pipe
@@ -665,10 +555,7 @@ def command_runner(
         _stderr = open(stderr, "wb")
         stderr_destination = "file"
     elif stderr is False:
-        try:
-            _stderr = subprocess.DEVNULL
-        except AttributeError:
-            _stderr = PIPE
+        _stderr = subprocess.DEVNULL
         stderr_destination = None
     elif stderr is not None:
         _stderr = stderr
@@ -698,12 +585,8 @@ def command_runner(
 
         # We also need to check that stream has readline, in case we're writing to files instead of PIPE
 
-        # Another magnificent python 2.7 fix
-        # So we need to convert sentinel_char which would be unicode because of unicode_litterals
-        # to str which is the output format from stream.readline()
-
         if hasattr(stream, "readline"):
-            sentinel_char = str("") if hasattr(stream, "encoding") else b""
+            sentinel_char = "" if hasattr(stream, "encoding") else b""
             for line in iter(stream.readline, sentinel_char):
                 output_queue.put(line)
             output_queue.put(None)
@@ -891,8 +774,7 @@ def command_runner(
         # type: (...) -> None
 
         """
-        Since elder python versions don't have timeout, we need to manually check the timeout for a process
-        when working in process monitor mode
+        We need to manually check the timeout for a process when working in process monitor mode
         """
 
         begin_time = datetime.now()
@@ -965,8 +847,8 @@ def command_runner(
             except (TimeoutExpired, ValueError):
                 pass
 
-            # Fix python 2.7 first process.communicate() call will have output whereas other python versions
-            # will give output in second process.communicate() call
+            # The first process.communicate() call is skipped when process finishes before the loop above
+            # In that case, output comes from the second process.communicate() call
             if output_stdout_end and len(output_stdout_end) > 0:
                 output_stdout = output_stdout_end
             if output_stderr_end and len(output_stderr_end) > 0:
@@ -1019,11 +901,8 @@ def command_runner(
         # Finally, we won't use encoding & errors arguments for Popen
         # since it would defeat the idea of binary pipe reading in live mode
 
-        # Python >= 3.3 has SubProcessError(TimeoutExpired) class
-        # Python >= 3.6 has encoding & error arguments
         # Python >= 3.7 has creationflags arguments for process priority under windows
         # universal_newlines=True makes netstat command fail under windows
-        # timeout does not work under Python 2.7 with subprocess32 < 3.5
         # decoder may be cp437 or unicode_escape for dos commands or utf-8 for powershell
 
         if priority:
@@ -1038,36 +917,20 @@ def command_runner(
             # else:
             #     kwargs["preexec_fn"] = lambda: os.nice(process_prio)
 
-        # Disabling pylint error for the same reason as above
-        # pylint: disable=E1123
-        if sys.version_info >= (3, 6):
-            process = subprocess.Popen(
-                command,
-                stdin=stdin,
-                stdout=_stdout,
-                stderr=_stderr,
-                shell=shell,
-                universal_newlines=universal_newlines,
-                encoding=encoding if encoding is not False else None,
-                errors=errors if encoding is not False else None,
-                creationflags=creationflags,
-                bufsize=bufsize,  # 1 = line buffered
-                close_fds=close_fds,
-                **kwargs
-            )
-        else:
-            process = subprocess.Popen(
-                command,
-                stdin=stdin,
-                stdout=_stdout,
-                stderr=_stderr,
-                shell=shell,
-                universal_newlines=universal_newlines,
-                creationflags=creationflags,
-                bufsize=bufsize,
-                close_fds=close_fds,
-                **kwargs
-            )
+        process = subprocess.Popen(
+            command,
+            stdin=stdin,
+            stdout=_stdout,
+            stderr=_stderr,
+            shell=shell,
+            universal_newlines=universal_newlines,
+            encoding=encoding if encoding is not False else None,
+            errors=errors if encoding is not False else None,
+            creationflags=creationflags,
+            bufsize=bufsize,  # 1 = line buffered
+            close_fds=close_fds,
+            **kwargs
+        )
 
         # Set process priority if not set earlier by creationflags
         if priority and (
@@ -1192,9 +1055,7 @@ def command_runner(
         if stdout_destination == "file":
             _stdout.write(message.encode(error_encoding, errors=errors))
         exit_code, output_stdout = (-253, message)
-    # On python 2.7, OSError is also raised when file is not found (no FileNotFoundError)
-    # pylint: disable=W0705 (duplicate-except)
-    except (OSError, IOError) as exc:
+    except OSError as exc:
         message = 'Command "{}" failed because of OS: {}'.format(
             command, to_encoding(exc.__str__(), error_encoding, errors)
         )
@@ -1259,8 +1120,6 @@ def command_runner(
     # With polling, we return None if nothing has been send to the queues
     # With monitor, process.communicate() will result in '' even if nothing has been sent
     # Let's fix this here
-    # Python 2.7 will return False to u'' == '' (UnicodeWarning: Unicode equal comparison failed)
-    # so we have to make the following statement
     if stdout_destination is None or (
         output_stdout is not None and len(output_stdout) == 0
     ):
@@ -1294,15 +1153,12 @@ def command_runner(
     return exit_code, _get_error_output(output_stdout, output_stderr)
 
 
-if sys.version_info[0] >= 3:
-
-    @threaded
-    def command_runner_threaded(*args, **kwargs):
-        """
-        Threaded version of command_runner_threaded which returns concurrent.Future result
-        Not available for Python 2.7
-        """
-        return command_runner(*args, **kwargs)
+@threaded
+def command_runner_threaded(*args, **kwargs):
+    """
+    Threaded version of command_runner which returns concurrent.Future result
+    """
+    return command_runner(*args, **kwargs)
 
 
 def deferred_command(command, defer_time=300):
