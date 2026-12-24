@@ -802,6 +802,32 @@ def test_split_streams():
                 assert "0.0.0.0" in stderr
 
 
+def test_split_streams_with_failing_command():
+    """
+    A failing command that writes to stderr must return its result regardless of valid_exit_codes
+    """
+    command = [
+        sys.executable,
+        "-c",
+        "import sys; print('out'); sys.stderr.write('err'); sys.exit(3)",
+    ]
+    for method in methods:
+        for valid_exit_codes in [False, None, True, [3], [0, 1]]:
+            on_exit_calls = []
+            exit_code, stdout, stderr = command_runner(
+                command,
+                split_streams=True,
+                method=method,
+                valid_exit_codes=valid_exit_codes,
+                on_exit=lambda: on_exit_calls.append(True),
+            )
+            msg = "method={}, valid_exit_codes={}".format(method, valid_exit_codes)
+            assert exit_code == 3, msg
+            assert stdout == "out\n", msg
+            assert stderr == "err", msg
+            assert on_exit_calls == [True], msg
+
+
 def test_on_exit():
     def on_exit():
         global ON_EXIT_CALLED
@@ -1009,6 +1035,7 @@ if __name__ == "__main__":
     test_powershell_output()
     test_null_redir()
     test_split_streams()
+    test_split_streams_with_failing_command()
     test_on_exit()
     test_no_close_queues()
     test_low_priority()

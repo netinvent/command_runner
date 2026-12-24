@@ -1135,10 +1135,10 @@ def command_runner(
     if stderr_destination not in ["stdout", None]:
         stderr_output = to_encoding(output_stderr, error_encoding, errors)
         if stderr_output and not silent:
-            if exit_code == 0 or (
-                valid_exit_codes
-                and valid_exit_codes is True
-                or exit_code in valid_exit_codes
+            if (
+                exit_code == 0
+                or valid_exit_codes is True
+                or (valid_exit_codes and exit_code in valid_exit_codes)
             ):
                 logger.debug("STDERR: " + stderr_output)
             else:
