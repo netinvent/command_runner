@@ -370,6 +370,109 @@ def test_file_output_returns_when_command_ends():
         assert "out" in content and "err" in content, content
 
 
+def test_log_replace():
+    """
+    Strings from log_replace must never be logged, and the command must never show up unmodified in messages
+    """
+
+    class LogCapture(logging.Handler):
+        def __init__(self):
+            logging.Handler.__init__(self)
+            self.contents = ""
+
+        def emit(self, record):
+            self.contents += self.format(record) + "\n"
+
+    def run(command, **arguments):
+        log_capture = LogCapture()
+        runner_logger = logging.getLogger("command_runner")
+        previous_level = runner_logger.level
+        runner_logger.setLevel(logging.DEBUG)
+        runner_logger.addHandler(log_capture)
+        try:
+            return command_runner(command, **arguments), log_capture.contents
+        finally:
+            runner_logger.removeHandler(log_capture)
+            runner_logger.setLevel(previous_level)
+
+    def raise_error(line):
+        raise RuntimeError("Cannot handle " + line)
+
+    def python_cmd(code):
+        return [sys.executable, "-c", code, "mypassword"]
+
+    log_replace = {"mypassword": "****"}
+    print_code = "import sys; print(sys.argv[1]); sys.stderr.write(sys.argv[1])"
+    sleep_code = "import time; time.sleep(10)"
+    print_sleep_code = (
+        "import sys, time; print(sys.argv[1], flush=True); time.sleep(10)"
+    )
+
+    # Whenever the command does not print anything, messages must not contain the replaced string either
+    for name, command, arguments, expected_exit_code in [
+        ("success", python_cmd("pass"), {}, 0),
+        ("failure", python_cmd("import sys; sys.exit(3)"), {}, 3),
+        ("timeout", python_cmd(sleep_code), {"timeout": 1}, -254),
+        ("stop_on", python_cmd(sleep_code), {"stop_on": lambda: True}, -251),
+        ("not found", ["nonexistent_command", "mypassword"], {}, -253),
+        ("name not found", ["nonexistent_mypassword"], {}, -253),
+        ("bogus method", python_cmd("pass"), {"method": "bogus"}, -250),
+        (
+            "failing callback",
+            python_cmd(print_code),
+            {"method": "poller", "stdout": raise_error},
+            -255,
+        ),
+    ]:
+        (exit_code, output), logs = run(command, log_replace=log_replace, **arguments)
+        msg = "case={}, output={}, logs={}".format(name, output, logs)
+        assert exit_code == expected_exit_code, msg
+        assert "mypassword" not in logs, msg
+        assert "mypassword" not in (output or ""), msg
+
+    # When the command prints the string, it's replaced in logs but the output is left untouched
+    for method in methods:
+        (exit_code, stdout, stderr), logs = run(
+            python_cmd(print_code),
+            log_replace=log_replace,
+            split_streams=True,
+            method=method,
+        )
+        assert (exit_code, stdout, stderr) == (0, "mypassword\n", "mypassword")
+        assert "mypassword" not in logs, logs
+        assert "STDOUT: ****" in logs and "STDERR: ****" in logs, logs
+
+        (exit_code, output), logs = run(
+            python_cmd(print_sleep_code),
+            log_replace=log_replace,
+            timeout=2,
+            method=method,
+        )
+        assert exit_code == -254
+        assert output.endswith("Original output was: mypassword\n"), output
+        assert output.count("mypassword") == 1, output
+        assert "mypassword" not in logs, logs
+
+    # Truncated output must not contain parts of the string
+    (exit_code, output), logs = run(
+        python_cmd(
+            "import time; print('mypass' + 'word' + 'x' * 995, flush=True); time.sleep(10)"
+        ),
+        log_replace=log_replace,
+        timeout=2,
+    )
+    assert exit_code == -254
+    assert "wordx" not in logs and "x" * 995 in logs, logs
+
+    # Strings containing each other, and replacement that isn't a string
+    (exit_code, _), logs = run(
+        python_cmd("pass") + ["abc", "abcdef", "ghi"],
+        log_replace={"abc": "short", "abcdef": "long", "ghi": None},
+    )
+    assert exit_code == 0
+    assert "'short', 'long', 'None'" in logs, logs
+
+
 def test_valid_exit_codes():
     """
     Test command_runner with a failed ping but that should not trigger an error
@@ -1133,6 +1236,7 @@ if __name__ == "__main__":
     test_not_found()
     test_file_output()
     test_file_output_returns_when_command_ends()
+    test_log_replace()
     test_valid_exit_codes()
     test_unix_only_split_command()
     test_create_no_window()

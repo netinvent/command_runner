@@ -6,6 +6,9 @@
   - In that case, stderr is now logged with ERROR level
 - Fix `method="poller"` and `live_output=True` always waited for timeout when stdout or stderr was redirected to a file
 - Fix `method="poller"` and `live_output=True` used a full CPU core and called `stop_on` continuously when there was no output to read
+- Fix `log_replace` was not applied on timeouts, `stop_on` and errors, neither in logs nor in returned messages
+  - Command output is now also replaced in logs. Returned output and output files are left untouched
+  - Fix strings which contain another replaced string were only partially replaced
 
 # v1.5.2 - Leave the queues alone
 

@@ -28,6 +28,7 @@ import shlex
 import subprocess
 import sys
 import threading
+import traceback
 from concurrent.futures import Future
 from datetime import datetime
 from functools import wraps
@@ -504,6 +505,45 @@ def command_runner(
         elif shell and isinstance(command, list):
             command = " ".join(command)
 
+    # Longest strings first, so a string which contains another one gets fully replaced
+    log_replacements = sorted(
+        ((str(k), str(v)) for k, v in (log_replace or {}).items() if str(k)),
+        key=lambda x: len(x[0]),
+        reverse=True,
+    )
+
+    def _log_safe(
+        value,  # type: Any
+    ):
+        # type: (...) -> Any
+        """
+        Apply log_replace to anything that will be logged
+        """
+        if not log_replacements:
+            return value
+        if isinstance(value, (list, tuple)):
+            return [_log_safe(x) for x in value]
+        value = str(value)
+        for k, v in log_replacements:
+            value = value.replace(k, v)
+        return value
+
+    def _log_error_with_trace(
+        message,  # type: str
+    ):
+        # type: (...) -> None
+        """
+        Log current exception. Tracebacks contain the exception message, hence they need log_replace too
+        """
+        if log_replacements:
+            trace = _log_safe(traceback.format_exc().rstrip())
+            logger.error("{}\n{}".format(message, trace))
+        else:
+            logger.error(message, exc_info=True)
+
+    # Only use this one in logs and messages, never the real command
+    log_command = _log_safe(command)
+
     # Set default values for kwargs
     errors = kwargs.pop(
         "errors", "backslashreplace"
@@ -888,6 +928,8 @@ def command_runner(
 
     # After all the stuff above, here's finally the function main entry point
     output_stdout = output_stderr = None
+    # What we log when it differs from what we return
+    log_message = None
 
     try:
         # Don't allow monitor method when stdout or stderr is callback/queue redirection (makes no sense)
@@ -1020,14 +1062,8 @@ def command_runner(
             elif stdout_destination == "file" and output_stderr:
                 _stdout.write(output_stderr.encode(encoding, errors=errors))
 
-        if log_replace:
-            for k, v in log_replace.items():
-                if isinstance(command, list):
-                    command = [str(x).replace(k, v) for x in command]
-                elif isinstance(command, str):
-                    command = command.replace(k, v)
         logger.debug(
-            'Command "{}" returned with exit code "{}"'.format(command, exit_code)
+            'Command "{}" returned with exit code "{}"'.format(log_command, exit_code)
         )
     except subprocess.CalledProcessError as exc:
         exit_code = exc.returncode
@@ -1046,14 +1082,15 @@ def command_runner(
         if not silent:
             logger_fn(
                 'Command "{}" failed with{} exit code "{}"'.format(
-                    command,
+                    log_command,
                     valid_exit_codes_msg,
                     exc.returncode,
                 )
             )
     except FileNotFoundError as exc:
         message = 'Command "{}" failed, file not found: {}'.format(
-            command, to_encoding(exc.__str__(), error_encoding, errors)
+            log_command,
+            to_encoding(_log_safe(exc.__str__()), error_encoding, errors),
         )
         if not silent:
             logger.error(message)
@@ -1062,7 +1099,8 @@ def command_runner(
         exit_code, output_stdout = (-253, message)
     except OSError as exc:
         message = 'Command "{}" failed because of OS: {}'.format(
-            command, to_encoding(exc.__str__(), error_encoding, errors)
+            log_command,
+            to_encoding(_log_safe(exc.__str__()), error_encoding, errors),
         )
         if not silent:
             logger.error(message)
@@ -1070,44 +1108,48 @@ def command_runner(
             _stdout.write(message.encode(error_encoding, errors=errors))
         exit_code, output_stdout = (-253, message)
     except TimeoutExpired as exc:
-        message = 'Timeout {} seconds expired for command "{}" execution. Original output was: {}'.format(
-            timeout, command, to_encoding(exc.output, error_encoding, errors)[-1000:]
+        output = to_encoding(exc.output, error_encoding, errors)
+        message = 'Timeout {} seconds expired for command "{}" execution. Original output was: '.format(
+            timeout, log_command
         )
+        # Apply log_replace before truncating, or else we could log half of a string to replace
+        log_message = message + _log_safe(output)[-1000:]
+        message += output[-1000:]
         if not silent:
-            logger.error(message)
+            logger.error(log_message)
         if stdout_destination == "file":
             _stdout.write(message.encode(error_encoding, errors=errors))
         exit_code, output_stdout = (-254, message)
     except StopOnInterrupt as exc:
-        message = "Command {} was stopped because stop_on function returned True. Original output was: {}".format(
-            command, to_encoding(exc.output, error_encoding, errors)[-1000:]
+        output = to_encoding(exc.output, error_encoding, errors)
+        message = "Command {} was stopped because stop_on function returned True. Original output was: ".format(
+            log_command
         )
+        log_message = message + _log_safe(output)[-1000:]
+        message += output[-1000:]
         if not silent:
-            logger.info(message)
+            logger.info(log_message)
         if stdout_destination == "file":
             _stdout.write(message.encode(error_encoding, errors=errors))
         exit_code, output_stdout = (-251, message)
     except ValueError as exc:
-        message = to_encoding(exc.__str__(), error_encoding, errors)
+        message = to_encoding(_log_safe(exc.__str__()), error_encoding, errors)
         if not silent:
-            logger.error(message, exc_info=True)
+            _log_error_with_trace(message)
         if stdout_destination == "file":
             _stdout.write(message)
         exit_code, output_stdout = (-250, message)
     # We need to be able to catch a broad exception
     # pylint: disable=W0703
     except Exception as exc:
+        message = to_encoding(_log_safe(exc.__str__()), error_encoding, errors)
         if not silent:
-            logger.error(
+            _log_error_with_trace(
                 'Command "{}" failed for unknown reasons: {}'.format(
-                    command, to_encoding(exc.__str__(), error_encoding, errors)
-                ),
-                exc_info=True,
+                    log_command, message
+                )
             )
-        exit_code, output_stdout = (
-            -255,
-            to_encoding(exc.__str__(), error_encoding, errors),
-        )
+        exit_code, output_stdout = (-255, message)
     finally:
         if stdout_destination == "file":
             _stdout.close()
@@ -1136,9 +1178,9 @@ def command_runner(
 
     stdout_output = to_encoding(output_stdout, error_encoding, errors)
     if stdout_output:
-        logger.debug("STDOUT: " + stdout_output)
+        logger.debug("STDOUT: " + (log_message or _log_safe(stdout_output)))
     if stderr_destination not in ["stdout", None]:
-        stderr_output = to_encoding(output_stderr, error_encoding, errors)
+        stderr_output = _log_safe(to_encoding(output_stderr, error_encoding, errors))
         if stderr_output and not silent:
             if (
                 exit_code == 0

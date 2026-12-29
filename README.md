@@ -441,13 +441,15 @@ Example:
 from command_runner import command_runner
 
 log_replace = {
-    'mypassword': '****",
+    'mypassword': '****',
     'MyToken': 'you_cant_see_me',
 }
 
 exit_code, output = command_runner('export PASSWORD=mypassword some_exe --token MyToken', shell=True, log_replace=log_replace)
 ```
 If we have enabled debug logging or we get an error, the command logged will look like `export PASSWORD=**** some_exe --token you_cant_see_me`
+
+Replacements also apply to the command's output when it is logged. The output returned by `command_runner` and the output files are never modified, so they may still contain sensitive data if the command prints it.
 
 ### Other arguments
 
@@ -479,7 +481,7 @@ It also uses the following standard arguments:
  - universal_newlines (bool): Like Popen, defaults to False
  - creation_flags (int): Like Popen, defaults to 0
  - bufsize (int): Like Popen, defaults to 16384. Line buffering (bufsize=1) is deprecated since Python 3.7
- - log_replace (dict): A dict of strings as keys and their replacement, in order to avoid sensitive command divulgation in logs
+ - log_replace (dict): A dict of strings as keys and their replacement, in order to avoid sensitive command and output divulgation in logs
 
 **Note that ALL other subprocess.Popen arguments are supported, since they are directly passed to subprocess.**
 
