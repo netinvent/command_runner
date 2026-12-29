@@ -1,3 +1,11 @@
+# v2.0.0 (unreleased)
+
+- Drop support for Python 2.7 to 3.5. Python 3.6 is now the minimum version
+  - Users of older Python versions should stay on the 1.7.x releases
+- Fix TypeError with `split_streams=True` when a failing command writes to stderr, unless `valid_exit_codes` was set
+  - In that case, stderr is now logged with ERROR level
+- Fix `method="poller"` and `live_output=True` always waited for timeout when stdout or stderr was redirected to a file
+
 # v1.5.2 - Leave the queues alone
 
 - New `no_close_queues` parameter to leave stdout/stderr queues open for later usage by parent functions

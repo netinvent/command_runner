@@ -682,7 +682,8 @@ def command_runner(
             output_stdout = output_stderr = ""
 
         try:
-            if stdout_destination is not None:
+            # Streams are None when output isn't a pipe (file, file descriptor, null), hence there's nothing to read
+            if process.stdout is not None:
                 stdout_read_queue = True
                 stdout_queue = queue.Queue()
                 stdout_read_thread = threading.Thread(
@@ -694,7 +695,7 @@ def command_runner(
                 stdout_read_queue = False
 
             # Don't bother to read stderr if we redirect to stdout
-            if stderr_destination not in ["stdout", None]:
+            if process.stderr is not None:
                 stderr_read_queue = True
                 stderr_queue = queue.Queue()
                 stderr_read_thread = threading.Thread(

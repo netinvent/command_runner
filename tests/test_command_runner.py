@@ -302,6 +302,74 @@ def test_file_output():
         os.remove(stderr_filename)
 
 
+def test_file_output_returns_when_command_ends():
+    """
+    When output isn't a pipe, command_runner must return once the command is done instead of waiting for timeout
+    """
+    stdout_filename = "temp_returns.test"
+    stderr_filename = "temp_returns.test.err"
+    command = [
+        sys.executable,
+        "-c",
+        "import sys; print('out'); sys.stderr.write('err')",
+    ]
+
+    def read_and_remove(filename):
+        with open(filename, "r", encoding=ENCODING) as file_handle:
+            content = file_handle.read()
+        os.remove(filename)
+        return content
+
+    for arguments in [
+        {"method": "monitor"},
+        {"method": "poller"},
+        {"live_output": True},
+    ]:
+        # stdout only, stderr is redirected to stdout
+        exit_code, output = command_runner(
+            command, stdout=stdout_filename, timeout=5, **arguments
+        )
+        content = read_and_remove(stdout_filename)
+        assert exit_code == 0, "arguments={}, output={}".format(arguments, output)
+        assert output is None, "arguments={}".format(arguments)
+        assert "out" in content and "err" in content, content
+        assert "Timeout" not in content, content
+
+        # stderr only
+        exit_code, output = command_runner(
+            command, stderr=stderr_filename, timeout=5, **arguments
+        )
+        content = read_and_remove(stderr_filename)
+        assert exit_code == 0, "arguments={}, output={}".format(arguments, output)
+        assert output == "out\n", "arguments={}".format(arguments)
+        assert content == "err", content
+
+        # Both files
+        exit_code, stdout, stderr = command_runner(
+            command,
+            stdout=stdout_filename,
+            stderr=stderr_filename,
+            split_streams=True,
+            timeout=5,
+            **arguments
+        )
+        content = read_and_remove(stdout_filename)
+        err_content = read_and_remove(stderr_filename)
+        assert exit_code == 0, "arguments={}, output={}".format(arguments, stdout)
+        assert stdout is None and stderr is None, "arguments={}".format(arguments)
+        assert content.strip() == "out", content
+        assert err_content == "err", err_content
+
+        # Already opened file
+        with open(stdout_filename, "wb") as file_handle:
+            exit_code, output = command_runner(
+                command, stdout=file_handle, timeout=5, **arguments
+            )
+        content = read_and_remove(stdout_filename)
+        assert exit_code == 0, "arguments={}, output={}".format(arguments, output)
+        assert "out" in content and "err" in content, content
+
+
 def test_valid_exit_codes():
     """
     Test command_runner with a failed ping but that should not trigger an error
@@ -1021,6 +1089,7 @@ if __name__ == "__main__":
     test_live_output()
     test_not_found()
     test_file_output()
+    test_file_output_returns_when_command_ends()
     test_valid_exit_codes()
     test_unix_only_split_command()
     test_create_no_window()
