@@ -5,6 +5,7 @@
 - Fix TypeError with `split_streams=True` when a failing command writes to stderr, unless `valid_exit_codes` was set
   - In that case, stderr is now logged with ERROR level
 - Fix `method="poller"` and `live_output=True` always waited for timeout when stdout or stderr was redirected to a file
+- Fix `method="poller"` and `live_output=True` used a full CPU core and called `stop_on` continuously when there was no output to read
 
 # v1.5.2 - Leave the queues alone
 

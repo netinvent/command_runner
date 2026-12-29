@@ -490,6 +490,49 @@ def test_stop_on_argument():
         )
 
 
+def test_stop_on_respects_check_interval():
+    """
+    When there's no output to read, poller must wait check_interval between two checks instead of overloading CPU
+    """
+    command = [sys.executable, "-c", "import time; time.sleep(2)"]
+    filename = "temp_check_interval.test"
+
+    for stdout in [False, filename]:
+        calls = []
+        exit_code, output = command_runner(
+            command,
+            method="poller",
+            stdout=stdout,
+            check_interval=0.1,
+            stop_on=lambda: calls.append(True),
+        )
+        if stdout:
+            os.remove(stdout)
+        assert exit_code == 0, "stdout={}, output={}".format(stdout, output)
+        # We expect about 20 calls, but let's not be picky on slow machines
+        assert (
+            5 <= len(calls) <= 50
+        ), "stop_on should be called every check_interval, got {} calls with stdout={}".format(
+            len(calls), stdout
+        )
+
+        # stop_on and timeout must still work without output to read
+        for arguments, expected_exit_code in [
+            ({"stop_on": lambda: True}, -251),
+            ({"timeout": 1}, -254),
+        ]:
+            reset_elapsed_time()
+            exit_code, output = command_runner(
+                command, method="poller", stdout=stdout, **arguments
+            )
+            if stdout:
+                os.remove(stdout)
+            assert (
+                exit_code == expected_exit_code
+            ), "stdout={}, exit_code={}, output={}".format(stdout, exit_code, output)
+            assert get_elapsed_time() < 1.9, "Process should have been stopped earlier"
+
+
 def test_process_callback():
     def callback(process_id):
         global PROCESS_ID
@@ -1095,6 +1138,7 @@ if __name__ == "__main__":
     test_create_no_window()
     test_read_file()
     test_stop_on_argument()
+    test_stop_on_respects_check_interval()
     test_process_callback()
     test_stream_callback()
     test_queue_output()

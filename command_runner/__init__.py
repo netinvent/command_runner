@@ -755,7 +755,11 @@ def command_runner(
             # Make sure we wait for the process to terminate, even after
             # output_queue has finished sending data, so we catch the exit code
             while process.poll() is None:
-                __check_timeout(begin_time, timeout)
+                try:
+                    # Returns as soon as the process ends, without overloading CPU
+                    process.wait(timeout=check_interval)
+                except TimeoutExpired:
+                    __check_timeout(begin_time, timeout)
             # Additional timeout check to make sure we don't return an exit code from processes
             # that were killed because of timeout
             __check_timeout(begin_time, timeout)
