@@ -593,11 +593,25 @@ def test_stop_on_argument():
         )
 
 
+def remove_file(filename):
+    """
+    On Windows, a killed process may keep its files open for a short time, during which they cannot be deleted
+    """
+    for _ in range(50):
+        try:
+            os.remove(filename)
+            return
+        except PermissionError:
+            sleep(0.1)
+    os.remove(filename)
+
+
 def test_stop_on_respects_check_interval():
     """
     When there's no output to read, poller must wait check_interval between two checks instead of overloading CPU
     """
     command = [sys.executable, "-c", "import time; time.sleep(2)"]
+    long_command = [sys.executable, "-c", "import time; time.sleep(20)"]
     filename = "temp_check_interval.test"
 
     for stdout in [False, filename]:
@@ -610,7 +624,7 @@ def test_stop_on_respects_check_interval():
             stop_on=lambda: calls.append(True),
         )
         if stdout:
-            os.remove(stdout)
+            remove_file(stdout)
         assert exit_code == 0, "stdout={}, output={}".format(stdout, output)
         # We expect about 20 calls, but let's not be picky on slow machines
         assert (
@@ -626,14 +640,15 @@ def test_stop_on_respects_check_interval():
         ]:
             reset_elapsed_time()
             exit_code, output = command_runner(
-                command, method="poller", stdout=stdout, **arguments
+                long_command, method="poller", stdout=stdout, **arguments
             )
+            elapsed_time = get_elapsed_time()
             if stdout:
-                os.remove(stdout)
+                remove_file(stdout)
             assert (
                 exit_code == expected_exit_code
             ), "stdout={}, exit_code={}, output={}".format(stdout, exit_code, output)
-            assert get_elapsed_time() < 1.9, "Process should have been stopped earlier"
+            assert elapsed_time < 10, "Process should have been stopped earlier"
 
 
 def test_process_callback():
