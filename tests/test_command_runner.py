@@ -729,7 +729,7 @@ def test_no_process_left_running():
         except SystemExit as exc:
             assert exc.code == 5
         else:
-            assert False, "SystemExit should not be catched, {}".format(arguments)
+            assert False, "SystemExit should not be caught, {}".format(arguments)
         finally:
             assert_process_ends(processes[0], arguments)
 

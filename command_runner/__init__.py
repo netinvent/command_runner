@@ -660,7 +660,7 @@ def command_runner(
     ):
         # type: (...) -> None
         """
-        Kill process and its childs, unless it's already finished
+        Kill process and its children, unless it's already finished
         """
         if process.poll() is None:
             try:
