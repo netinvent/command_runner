@@ -651,6 +651,109 @@ def test_stop_on_respects_check_interval():
             assert elapsed_time < 10, "Process should have been stopped earlier"
 
 
+def test_no_process_left_running():
+    """
+    When something goes wrong after launch, the process must be stopped and we must return right away
+    """
+    command = [
+        sys.executable,
+        "-c",
+        "import sys, time; print('out', flush=True); sys.stderr.write('err\\n'); sys.stderr.flush(); time.sleep(20)",
+    ]
+
+    def assert_process_ends(process, msg):
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            assert False, "Process has been left running, {}".format(msg)
+
+    def raise_error(*_):
+        raise RuntimeError("user function failed")
+
+    def exit_program(*_):
+        sys.exit(5)
+
+    class ClosedConsole:
+        def write(self, _):
+            raise BrokenPipeError("console is closed")
+
+    for arguments, expected_exit_code in [
+        ({"method": "poller", "stdout": raise_error}, -255),
+        ({"method": "poller", "stderr": raise_error}, -255),
+        ({"method": "poller", "stop_on": raise_error}, -255),
+        ({"method": "monitor", "stop_on": raise_error}, -255),
+        ({"live_output": True}, -253),
+    ]:
+        processes = []
+        console = sys.stdout
+        if arguments.get("live_output"):
+            sys.stdout = ClosedConsole()
+        reset_elapsed_time()
+        try:
+            exit_code, output = command_runner(
+                command, process_callback=processes.append, **arguments
+            )
+        finally:
+            sys.stdout = console
+        elapsed_time = get_elapsed_time()
+        msg = "arguments={}, exit_code={}, output={}".format(
+            arguments, exit_code, output
+        )
+        assert_process_ends(processes[0], msg)
+        assert elapsed_time < 10, msg
+        assert exit_code == expected_exit_code, msg
+
+    # process_callback itself fails
+    processes = []
+
+    def failing_process_callback(process):
+        processes.append(process)
+        raise_error()
+
+    exit_code, output = command_runner(
+        command, process_callback=failing_process_callback
+    )
+    assert_process_ends(processes[0], "failing process_callback")
+    assert exit_code == -255, output
+
+    # Program exit requests must go through, but still stop the process
+    for arguments in [
+        {"method": "poller", "stdout": exit_program},
+        {"method": "poller", "stop_on": exit_program},
+        {"method": "monitor", "stop_on": exit_program},
+    ]:
+        processes = []
+        try:
+            command_runner(command, process_callback=processes.append, **arguments)
+        except SystemExit as exc:
+            assert exc.code == 5
+        else:
+            assert False, "SystemExit should not be catched, {}".format(arguments)
+        finally:
+            assert_process_ends(processes[0], arguments)
+
+
+def test_bogus_arguments_do_not_launch_command():
+    """
+    Invalid arguments must be refused before launching anything
+    """
+    for arguments in [
+        {"method": "bogus"},
+        {"method": "bogus", "live_output": True},
+        {"io_priority": "bogus"},
+        {"priority": "bogus"},
+    ]:
+        processes = []
+        exit_code, output = command_runner(
+            [sys.executable, "-c", "pass"],
+            process_callback=processes.append,
+            **arguments
+        )
+        assert exit_code == -250, "arguments={}, output={}".format(arguments, output)
+        assert not processes, "Command was launched with {}".format(arguments)
+
+
 def test_process_callback():
     def callback(process_id):
         global PROCESS_ID
@@ -1258,6 +1361,8 @@ if __name__ == "__main__":
     test_read_file()
     test_stop_on_argument()
     test_stop_on_respects_check_interval()
+    test_no_process_left_running()
+    test_bogus_arguments_do_not_launch_command()
     test_process_callback()
     test_stream_callback()
     test_queue_output()

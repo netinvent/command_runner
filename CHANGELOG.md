@@ -9,6 +9,9 @@
 - Fix `log_replace` was not applied on timeouts, `stop_on` and errors, neither in logs nor in returned messages
   - Command output is now also replaced in logs. Returned output and output files are left untouched
   - Fix strings which contain another replaced string were only partially replaced
+- Fix command was left running when `stdout`/`stderr` callbacks, `stop_on`, `process_callback` or live output raised an exception
+- Fix `timeout` was not checked anymore in monitor mode once `stop_on` raised an exception. Now returns -255 like in poller mode
+- Fix command was launched in spite of an unknown `method` or `io_priority`
 
 # v1.5.2 - Leave the queues alone
 

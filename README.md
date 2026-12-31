@@ -78,6 +78,8 @@ Those exit codes are:
 - -254 : Timeout
 - -255 : Any other uncatched exceptions
 
+When something goes wrong after the command has been launched, including exceptions in your own callback functions, the command is stopped.
+
 This allows you to use the standard exit code logic, without having to deal with various exceptions.
 
 ### Default encoding

@@ -239,6 +239,23 @@ def _validate_process_priority(
     return priority
 
 
+def _validate_io_priority(
+    priority,  # type: str
+):
+    # type: (...) -> int
+    """
+    Check if io priority is valid
+    """
+    try:
+        return PRIORITIES["io"][priority.lower()]
+    except (AttributeError, KeyError):
+        raise ValueError(
+            "Bogus io priority given: {}. Please use one of {}".format(
+                priority, ", ".join(list(PRIORITIES["io"].keys()))
+            )
+        )
+
+
 def _set_priority(
     pid,  # type: int
     priority,  # type: Union[int, str]
@@ -253,14 +270,7 @@ def _set_priority(
         _priority = _validate_process_priority(priority)
         psutil.Process(pid).nice(_priority)
     elif priority_type == "io":
-        valid_io_priorities = list(PRIORITIES["io"].keys())
-        if priority not in valid_io_priorities:
-            raise ValueError(
-                "Bogus {} priority given: {}. Please use one of {}".format(
-                    priority_type, priority, ", ".join(valid_io_priorities)
-                )
-            )
-        psutil.Process(pid).ionice(PRIORITIES[priority_type][priority])
+        psutil.Process(pid).ionice(_validate_io_priority(priority))
     else:
         raise ValueError("Bogus priority type given.")
 
@@ -645,6 +655,20 @@ def command_runner(
                 return output_stderr
             return None
 
+    def _kill_process(
+        process,  # type: Union[subprocess.Popen[str], subprocess.Popen]
+    ):
+        # type: (...) -> None
+        """
+        Kill process and its childs, unless it's already finished
+        """
+        if process.poll() is None:
+            try:
+                kill_childs_mod(process.pid, itself=True, soft_kill=False)
+            except OSError:
+                # Process might have finished in the meantime
+                logger.debug("Trace:", exc_info=True)
+
     def _heartbeat_thread(
         process,  # type: Union[subprocess.Popen[str], subprocess.Popen]
         heartbeat,  # type: int
@@ -828,7 +852,16 @@ def command_runner(
                 kill_childs_mod(process.pid, itself=True, soft_kill=False)
                 must_stop["value"] = "T"  # T stands for TIMEOUT REACHED
                 break
-            if stop_on and stop_on():
+            try:
+                stop_requested = stop_on and stop_on()
+            # Without this, the thread would end and timeout would not be checked anymore
+            # pylint: disable=W0718 (broad-exception-caught)
+            except BaseException as exc:
+                must_stop["exception"] = exc
+                must_stop["value"] = "E"  # E stands for EXCEPTION IN STOP_ON
+                _kill_process(process)
+                break
+            if stop_requested:
                 kill_childs_mod(process.pid, itself=True, soft_kill=False)
                 must_stop["value"] = "S"  # S stands for STOP_ON RETURNED TRUE
                 break
@@ -920,6 +953,8 @@ def command_runner(
                 )
             if must_stop["value"] == "S":
                 raise StopOnInterrupt(_get_error_output(output_stdout, output_stderr))
+            if must_stop["value"] == "E":
+                raise must_stop["exception"]
             if split_streams:
                 return exit_code, output_stdout, output_stderr
             return exit_code, output_stdout
@@ -930,8 +965,16 @@ def command_runner(
     output_stdout = output_stderr = None
     # What we log when it differs from what we return
     log_message = None
+    # Process which needs to be stopped if anything goes wrong
+    running_process = None
 
     try:
+        # Don't launch anything if arguments are bogus
+        if method not in ("monitor", "poller"):
+            raise ValueError("Unknown method {} provided.".format(method))
+        if io_priority:
+            _validate_io_priority(io_priority)
+
         # Don't allow monitor method when stdout or stderr is callback/queue redirection (makes no sense)
         if method == "monitor" and (
             stdout_destination
@@ -978,6 +1021,7 @@ def command_runner(
             close_fds=close_fds,
             **kwargs
         )
+        running_process = process
 
         # Set process priority if not set earlier by creationflags
         if priority and (
@@ -1037,7 +1081,7 @@ def command_runner(
                     exit_code, output_stdout = _poll_process(
                         process, timeout, encoding, errors
                     )
-            elif method == "monitor":
+            else:
                 if split_streams:
                     exit_code, output_stdout, output_stderr = _monitor_process(
                         process, timeout, encoding, errors
@@ -1046,9 +1090,9 @@ def command_runner(
                     exit_code, output_stdout = _monitor_process(
                         process, timeout, encoding, errors
                     )
-            else:
-                raise ValueError("Unknown method {} provided.".format(method))
         except KbdInterruptGetOutput as exc:
+            # We'll kill it right below
+            running_process = None
             exit_code = -252
             output_stdout = "KeyboardInterrupted. Partial output\n{}".format(exc.output)
             try:
@@ -1108,6 +1152,8 @@ def command_runner(
             _stdout.write(message.encode(error_encoding, errors=errors))
         exit_code, output_stdout = (-253, message)
     except TimeoutExpired as exc:
+        # Has already been killed
+        running_process = None
         output = to_encoding(exc.output, error_encoding, errors)
         message = 'Timeout {} seconds expired for command "{}" execution. Original output was: '.format(
             timeout, log_command
@@ -1121,6 +1167,8 @@ def command_runner(
             _stdout.write(message.encode(error_encoding, errors=errors))
         exit_code, output_stdout = (-254, message)
     except StopOnInterrupt as exc:
+        # Has already been killed
+        running_process = None
         output = to_encoding(exc.output, error_encoding, errors)
         message = "Command {} was stopped because stop_on function returned True. Original output was: ".format(
             log_command
@@ -1151,6 +1199,9 @@ def command_runner(
             )
         exit_code, output_stdout = (-255, message)
     finally:
+        # Never leave a process running behind, whatever happened
+        if running_process is not None:
+            _kill_process(running_process)
         if stdout_destination == "file":
             _stdout.close()
         if stderr_destination == "file":
