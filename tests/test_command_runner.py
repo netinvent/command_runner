@@ -651,6 +651,122 @@ def test_stop_on_respects_check_interval():
             assert elapsed_time < 10, "Process should have been stopped earlier"
 
 
+def test_poller_silent_stream():
+    """
+    When only one of stdout / stderr has output, it must not be delayed by the other one
+    """
+    lines = 400
+
+    def interrupt():
+        raise KeyboardInterrupt
+
+    for stream in ["stdout", "stderr"]:
+        command = [
+            sys.executable,
+            "-c",
+            "import sys, time\nfor i in range({}): print('line', i, file=sys.{})\nsys.{}.flush()\ntime.sleep(30)".format(
+                lines, stream, stream
+            ),
+        ]
+        received = []
+
+        def got_all_lines():
+            return len(received) == lines
+
+        # Interrupted commands must return everything received so far
+        for arguments, expected_exit_code in [
+            ({"timeout": 5}, -254),
+            ({"timeout": 20, "stop_on": got_all_lines}, -251),
+            (
+                {"timeout": 20, "stop_on": lambda: got_all_lines() and interrupt()},
+                -252,
+            ),
+        ]:
+            received.clear()
+            arguments[stream] = received.append
+            reset_elapsed_time()
+            exit_code, stdout, _ = command_runner(
+                command, method="poller", split_streams=True, **arguments
+            )
+            elapsed_time = get_elapsed_time()
+            msg = "stream={}, exit_code={}, received={}, output={}".format(
+                stream, exit_code, len(received), stdout
+            )
+            assert exit_code == expected_exit_code, msg
+            assert len(received) == lines, msg
+            assert stdout.rstrip().endswith("line {}".format(lines - 1)), msg
+            assert elapsed_time < 15, msg
+
+
+def test_poller_big_output():
+    """
+    Big outputs must be complete and quick to get, and stop_on must not be called on every line
+    """
+    lines = 80000
+    calls = []
+    reset_elapsed_time()
+    exit_code, output = command_runner(
+        [
+            sys.executable,
+            "-c",
+            "for i in range({}): print(str(i).zfill(100))".format(lines),
+        ],
+        method="poller",
+        timeout=60,
+        check_interval=0.1,
+        stop_on=lambda: calls.append(True),
+    )
+    elapsed_time = get_elapsed_time()
+    assert exit_code == 0, output[-200:]
+    assert output.splitlines() == [str(i).zfill(100) for i in range(lines)]
+    assert len(calls) <= elapsed_time / 0.1 + 2, "stop_on called {} times".format(
+        len(calls)
+    )
+    assert elapsed_time < 15, "Took {} seconds".format(elapsed_time)
+
+    # Continuous output must not prevent timeout
+    reset_elapsed_time()
+    exit_code, _ = command_runner(
+        [sys.executable, "-c", "while True: print('x' * 100)"],
+        method="poller",
+        timeout=1,
+    )
+    assert exit_code == -254
+    assert get_elapsed_time() < 15
+
+
+def test_poller_stop_on_after_exit():
+    """
+    stop_on becoming True once the process is finished must not be reported as OS error
+    """
+    processes = []
+    exit_code, output = command_runner(
+        [sys.executable, "-c", "print('done')"],
+        method="poller",
+        process_callback=processes.append,
+        stop_on=lambda: processes[0].poll() is not None,
+    )
+    assert exit_code == -251, output
+    assert output.rstrip().endswith("done"), output
+
+
+def test_poller_binary_live_output():
+    """
+    Binary live output must work for stderr too
+    """
+    exit_code, stdout, stderr = command_runner(
+        [
+            sys.executable,
+            "-c",
+            "import sys; sys.stdout.write('out'); sys.stderr.write('err')",
+        ],
+        live_output=True,
+        encoding=False,
+        split_streams=True,
+    )
+    assert (exit_code, stdout, stderr) == (0, b"out", b"err")
+
+
 def test_no_process_left_running():
     """
     When something goes wrong after launch, the process must be stopped and we must return right away
@@ -732,6 +848,41 @@ def test_no_process_left_running():
             assert False, "SystemExit should not be caught, {}".format(arguments)
         finally:
             assert_process_ends(processes[0], arguments)
+
+
+def test_process_ends_while_killing_it():
+    """
+    psutil raises NoSuchProcess when the process finishes while we're looking for its childs
+    This must not prevent us from returning the right exit code
+    """
+
+    def no_such_process(self, *_, **__):
+        raise psutil.NoSuchProcess(self.pid)
+
+    def raise_error(_):
+        raise RuntimeError("user function failed")
+
+    command = [
+        sys.executable,
+        "-c",
+        "import time; print('out', flush=True); time.sleep(8)",
+    ]
+    original_children = psutil.Process.children
+    psutil.Process.children = no_such_process
+    try:
+        for arguments, expected_exit_code in [
+            ({"method": "monitor", "timeout": 1}, -254),
+            ({"method": "poller", "timeout": 1}, -254),
+            ({"method": "monitor", "stop_on": lambda: True}, -251),
+            ({"method": "poller", "stop_on": lambda: True}, -251),
+            ({"method": "poller", "stdout": raise_error}, -255),
+        ]:
+            exit_code, output = command_runner(command, **arguments)
+            assert exit_code == expected_exit_code, "arguments={}, output={}".format(
+                arguments, output
+            )
+    finally:
+        psutil.Process.children = original_children
 
 
 def test_bogus_arguments_do_not_launch_command():
@@ -1361,7 +1512,12 @@ if __name__ == "__main__":
     test_read_file()
     test_stop_on_argument()
     test_stop_on_respects_check_interval()
+    test_poller_silent_stream()
+    test_poller_big_output()
+    test_poller_stop_on_after_exit()
+    test_poller_binary_live_output()
     test_no_process_left_running()
+    test_process_ends_while_killing_it()
     test_bogus_arguments_do_not_launch_command()
     test_process_callback()
     test_stream_callback()

@@ -33,7 +33,7 @@ from concurrent.futures import Future
 from datetime import datetime
 from functools import wraps
 from logging import getLogger
-from time import sleep
+from time import monotonic, sleep
 from typing import Union, Optional, List, Tuple, Any, Callable
 
 # Avoid checking os type numerous times
@@ -433,8 +433,17 @@ def kill_childs_mod(
             ### END COMMAND_RUNNER MOD
         return False
     else:
-        for child in current_process.children(recursive=True):
+        ### BEGIN COMMAND_RUNNER MOD
+        try:
+            children = current_process.children(recursive=True)
+        # Process may finish by itself while we're looking for its childs, in which case psutil.NoSuchProcess is raised
+        # pylint: disable=W0703
+        except Exception:
+            logger.debug("Cannot list childs of pid {}".format(pid), exc_info=True)
+            children = []
+        for child in children:
             _process_killer(child, sig, soft_kill)
+        ### END COMMAND_RUNNER MOD
 
         if itself:
             _process_killer(current_process, sig, soft_kill)
@@ -621,11 +630,13 @@ def command_runner(
     def _read_pipe(
         stream,  # type: io.StringIO
         output_queue,  # type: queue.Queue
+        stream_name,  # type: str
     ):
         # type: (...) -> None
         """
         will read from subprocess.PIPE
         Must be threaded since readline() might be blocking on Windows GUI apps
+        Lines are sent as (stream_name, line), and (stream_name, None) once the stream is finished
 
         Partly based on https://stackoverflow.com/a/4896288/2635443
         """
@@ -638,8 +649,8 @@ def command_runner(
         if hasattr(stream, "readline"):
             sentinel_char = "" if hasattr(stream, "encoding") else b""
             for line in iter(stream.readline, sentinel_char):
-                output_queue.put(line)
-            output_queue.put(None)
+                output_queue.put((stream_name, line))
+            output_queue.put((stream_name, None))
             stream.close()
 
     def _get_error_output(output_stdout, output_stderr):
@@ -718,6 +729,18 @@ def command_runner(
         Returns an encoded string of the pipe output
         """
 
+        # Only join lines when needed, since concatenating on every line is slow with big outputs
+        stdout_lines = []
+        stderr_lines = []
+
+        def __get_output():
+            # type: (...) -> Tuple[Union[str, bytes], Union[str, bytes]]
+            """
+            Returns everything received so far
+            """
+            empty = b"" if encoding is False else ""
+            return empty.join(stdout_lines), empty.join(stderr_lines)
+
         def __check_timeout(
             begin_time,  # type: datetime.timestamp
             timeout,  # type: int
@@ -728,93 +751,83 @@ def command_runner(
             Since we check this a lot, we put it into a function
             """
             if timeout and (datetime.now() - begin_time).total_seconds() > timeout:
-                kill_childs_mod(process.pid, itself=True, soft_kill=False)
+                _kill_process(process)
                 raise TimeoutExpired(
-                    process, timeout, _get_error_output(output_stdout, output_stderr)
+                    process, timeout, _get_error_output(*__get_output())
                 )
             if stop_on and stop_on():
-                kill_childs_mod(process.pid, itself=True, soft_kill=False)
-                raise StopOnInterrupt(_get_error_output(output_stdout, output_stderr))
+                _kill_process(process)
+                raise StopOnInterrupt(_get_error_output(*__get_output()))
+
+        def __process_line(
+            stream_name,  # type: str
+            line,  # type: Union[str, bytes]
+        ):
+            # type: (...) -> None
+            """
+            Send a line to its destination(s) and keep it for the final output
+            """
+            if stream_name == "stdout":
+                destination, target, console = stdout_destination, stdout, sys.stdout
+            else:
+                destination, target, console = stderr_destination, stderr, sys.stderr
+
+            line = to_encoding(line, encoding, errors)
+            if destination == "callback":
+                target(line)
+            if destination == "queue":
+                target.put(line)
+            if live_output:
+                if encoding is False:
+                    # We need to allow binary output too, hence using sys.stdout.buffer instead of sys.stdout
+                    console.buffer.write(line)
+                else:
+                    console.write(line)
+            if stream_name == "stderr" and split_streams:
+                stderr_lines.append(line)
+            else:
+                stdout_lines.append(line)
 
         begin_time = datetime.now()
 
         heartbeat_thread(process, heartbeat)
 
-        if encoding is False:
-            output_stdout = output_stderr = b""
-        else:
-            output_stdout = output_stderr = ""
-
         try:
-            # Streams are None when output isn't a pipe (file, file descriptor, null), hence there's nothing to read
-            if process.stdout is not None:
-                stdout_read_queue = True
-                stdout_queue = queue.Queue()
-                stdout_read_thread = threading.Thread(
-                    target=_read_pipe, args=(process.stdout, stdout_queue)
-                )
-                stdout_read_thread.daemon = True  # thread dies with the program
-                stdout_read_thread.start()
-            else:
-                stdout_read_queue = False
+            # Both streams share one queue, so a silent stream never delays the other one
+            output_queue = queue.Queue()
+            open_streams = 0
+            for stream_name, stream in (
+                ("stdout", process.stdout),
+                ("stderr", process.stderr),
+            ):
+                # Streams are None when output isn't a pipe (file, file descriptor, null), hence there's nothing to read
+                # This is also the case for stderr if we redirect it to stdout
+                if stream is not None:
+                    open_streams += 1
+                    read_thread = threading.Thread(
+                        target=_read_pipe, args=(stream, output_queue, stream_name)
+                    )
+                    read_thread.daemon = True  # thread dies with the program
+                    read_thread.start()
 
-            # Don't bother to read stderr if we redirect to stdout
-            if process.stderr is not None:
-                stderr_read_queue = True
-                stderr_queue = queue.Queue()
-                stderr_read_thread = threading.Thread(
-                    target=_read_pipe, args=(process.stderr, stderr_queue)
-                )
-                stderr_read_thread.daemon = True  # thread dies with the program
-                stderr_read_thread.start()
-            else:
-                stderr_read_queue = False
-
-            while stdout_read_queue or stderr_read_queue:
-                if stdout_read_queue:
-                    try:
-                        line = stdout_queue.get(timeout=check_interval)
-                    except queue.Empty:
-                        pass
+            next_check = monotonic() + check_interval
+            while open_streams:
+                try:
+                    stream_name, line = output_queue.get(
+                        timeout=max(0, next_check - monotonic())
+                    )
+                except queue.Empty:
+                    pass
+                else:
+                    if line is None:
+                        open_streams -= 1
                     else:
-                        if line is None:
-                            stdout_read_queue = False
-                        else:
-                            line = to_encoding(line, encoding, errors)
-                            if stdout_destination == "callback":
-                                stdout(line)
-                            if stdout_destination == "queue":
-                                stdout.put(line)
-                            if live_output:
-                                if encoding == False:
-                                    # We need to allow binary output too, hence using sys.stdout.buffer instead of sys.stdout
-                                    sys.stdout.buffer.write(line)
-                                else:
-                                    sys.stdout.write(line)
-                            output_stdout += line
+                        __process_line(stream_name, line)
 
-                if stderr_read_queue:
-                    try:
-                        line = stderr_queue.get(timeout=check_interval)
-                    except queue.Empty:
-                        pass
-                    else:
-                        if line is None:
-                            stderr_read_queue = False
-                        else:
-                            line = to_encoding(line, encoding, errors)
-                            if stderr_destination == "callback":
-                                stderr(line)
-                            if stderr_destination == "queue":
-                                stderr.put(line)
-                            if live_output:
-                                sys.stderr.write(line)
-                            if split_streams:
-                                output_stderr += line
-                            else:
-                                output_stdout += line
-
-                __check_timeout(begin_time, timeout)
+                # Don't run checks on every line, since stop_on may be slow
+                if monotonic() >= next_check:
+                    __check_timeout(begin_time, timeout)
+                    next_check = monotonic() + check_interval
 
             # Make sure we wait for the process to terminate, even after
             # output_queue has finished sending data, so we catch the exit code
@@ -828,12 +841,13 @@ def command_runner(
             # that were killed because of timeout
             __check_timeout(begin_time, timeout)
             exit_code = process.poll()
+            output_stdout, output_stderr = __get_output()
             if split_streams:
                 return exit_code, output_stdout, output_stderr
             return exit_code, output_stdout
 
         except KeyboardInterrupt:
-            raise KbdInterruptGetOutput(_get_error_output(output_stdout, output_stderr))
+            raise KbdInterruptGetOutput(_get_error_output(*__get_output()))
 
     def _timeout_check_thread(
         process,  # type: Union[subprocess.Popen[str], subprocess.Popen]
