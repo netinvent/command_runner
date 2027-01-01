@@ -711,6 +711,87 @@ def command_runner(
             heartbeat_thread.daemon = True
             heartbeat_thread.start()
 
+    def _stop_process(
+        process,  # type: Union[subprocess.Popen[str], subprocess.Popen]
+        must_stop,  # type: dict
+        reason,  # type: str
+    ):
+        # type: (...) -> None
+        """
+        Always give the reason before killing, or else process may be seen as finished without knowing why
+        """
+        must_stop["value"] = reason
+        _kill_process(process)
+        must_stop["killed"] = True
+
+    def _stop_on_check_thread(
+        process,  # type: Union[subprocess.Popen[str], subprocess.Popen]
+        must_stop,  # type: dict
+        output_finished,  # type: threading.Event
+    ):
+        # type: (...) -> None
+
+        """
+        Check stop_on while the process runs
+        This needs its own thread, so a slow or stuck stop_on function cannot prevent timeout from working
+        Checks run until we have the whole output, since childs may still keep it open once the process is finished
+        """
+
+        while True:
+            try:
+                stop_requested = stop_on()
+            # pylint: disable=W0718 (broad-exception-caught)
+            except BaseException as exc:
+                must_stop["exception"] = exc
+                # E stands for EXCEPTION IN STOP_ON
+                _stop_process(process, must_stop, "E")
+                break
+            if stop_requested:
+                # S stands for STOP_ON RETURNED TRUE
+                _stop_process(process, must_stop, "S")
+                break
+            # We definitely need some wait time here or else we will overload CPU
+            if output_finished.wait(check_interval):
+                break
+
+    def _start_stop_on_thread(
+        process,  # type: Union[subprocess.Popen[str], subprocess.Popen]
+    ):
+        # type: (...) -> Tuple[dict, threading.Event]
+        """
+        Start checking stop_on if given
+        Returns the stop state, and the event to set once we don't need checks anymore
+        """
+        must_stop = {"value": False, "killed": False}
+        output_finished = threading.Event()
+
+        # We never wait for this thread to finish, since stop_on may be stuck
+        if stop_on:
+            thread = threading.Thread(
+                target=_stop_on_check_thread,
+                args=(process, must_stop, output_finished),
+            )
+            thread.daemon = True  # was setDaemon(True) which has been deprecated
+            thread.start()
+        return must_stop, output_finished
+
+    def _raise_if_stopped(
+        process,  # type: Union[subprocess.Popen[str], subprocess.Popen]
+        timeout,  # type: int
+        must_stop,  # type: dict
+        output,  # type: Union[str, bytes]
+    ):
+        # type: (...) -> None
+        """
+        Raise the exception that corresponds to the reason why we stopped the process, if we did
+        """
+        if must_stop["value"] == "T":
+            raise TimeoutExpired(process, timeout, output)
+        if must_stop["value"] == "S":
+            raise StopOnInterrupt(output)
+        if must_stop["value"] == "E":
+            raise must_stop["exception"]
+
     def _poll_process(
         process,  # type: Union[subprocess.Popen[str], subprocess.Popen]
         timeout,  # type: int
@@ -747,17 +828,23 @@ def command_runner(
         ):
             # type: (...) -> None
             """
-            Simple subfunction to check whether timeout is reached
+            Simple subfunction to check whether timeout is reached, or stop_on requested to stop
             Since we check this a lot, we put it into a function
             """
-            if timeout and (datetime.now() - begin_time).total_seconds() > timeout:
-                _kill_process(process)
-                raise TimeoutExpired(
-                    process, timeout, _get_error_output(*__get_output())
+            if (
+                timeout
+                and not must_stop["value"]
+                and (datetime.now() - begin_time).total_seconds() > timeout
+            ):
+                # T stands for TIMEOUT REACHED
+                _stop_process(process, must_stop, "T")
+            # Don't return while stop_on thread is still killing the process
+            if must_stop["value"] and (
+                must_stop["killed"] or process.poll() is not None
+            ):
+                _raise_if_stopped(
+                    process, timeout, must_stop, _get_error_output(*__get_output())
                 )
-            if stop_on and stop_on():
-                _kill_process(process)
-                raise StopOnInterrupt(_get_error_output(*__get_output()))
 
         def __process_line(
             stream_name,  # type: str
@@ -789,6 +876,7 @@ def command_runner(
                 stdout_lines.append(line)
 
         begin_time = datetime.now()
+        must_stop, output_finished = _start_stop_on_thread(process)
 
         heartbeat_thread(process, heartbeat)
 
@@ -824,7 +912,7 @@ def command_runner(
                     else:
                         __process_line(stream_name, line)
 
-                # Don't run checks on every line, since stop_on may be slow
+                # Don't run checks on every line, since this is slow with big outputs
                 if monotonic() >= next_check:
                     __check_timeout(begin_time, timeout)
                     next_check = monotonic() + check_interval
@@ -848,49 +936,9 @@ def command_runner(
 
         except KeyboardInterrupt:
             raise KbdInterruptGetOutput(_get_error_output(*__get_output()))
-
-    def _stop_monitored_process(
-        process,  # type: Union[subprocess.Popen[str], subprocess.Popen]
-        must_stop,  # type: dict
-        reason,  # type: str
-    ):
-        # type: (...) -> None
-        """
-        Always give the reason before killing, or else process may be seen as finished without knowing why
-        """
-        must_stop["value"] = reason
-        _kill_process(process)
-        must_stop["killed"] = True
-
-    def _stop_on_check_thread(
-        process,  # type: Union[subprocess.Popen[str], subprocess.Popen]
-        must_stop,  # type: dict
-        output_finished,  # type: threading.Event
-    ):
-        # type: (...) -> None
-
-        """
-        Check stop_on when working in process monitor mode
-        This needs its own thread, so a slow or stuck stop_on function cannot prevent timeout from working
-        Checks run until we have the whole output, since childs may still keep it open once the process is finished
-        """
-
-        while True:
-            try:
-                stop_requested = stop_on()
-            # pylint: disable=W0718 (broad-exception-caught)
-            except BaseException as exc:
-                must_stop["exception"] = exc
-                # E stands for EXCEPTION IN STOP_ON
-                _stop_monitored_process(process, must_stop, "E")
-                break
-            if stop_requested:
-                # S stands for STOP_ON RETURNED TRUE
-                _stop_monitored_process(process, must_stop, "S")
-                break
-            # We definitely need some wait time here or else we will overload CPU
-            if output_finished.wait(check_interval):
-                break
+        finally:
+            # Tell the thread to finish
+            output_finished.set()
 
     def _monitor_process(
         process,  # type: Union[subprocess.Popen[str], subprocess.Popen]
@@ -905,17 +953,7 @@ def command_runner(
         """
 
         begin_time = monotonic()
-        must_stop = {"value": False, "killed": False}
-        output_finished = threading.Event()
-
-        # We never wait for this thread to finish, since stop_on may be stuck
-        if stop_on:
-            thread = threading.Thread(
-                target=_stop_on_check_thread,
-                args=(process, must_stop, output_finished),
-            )
-            thread.daemon = True  # was setDaemon(True) which has been deprecated
-            thread.start()
+        must_stop, output_finished = _start_stop_on_thread(process)
 
         heartbeat_thread(process, heartbeat)
 
@@ -959,7 +997,7 @@ def command_runner(
                     and monotonic() - begin_time >= timeout
                 ):
                     # T stands for TIMEOUT REACHED
-                    _stop_monitored_process(process, must_stop, "T")
+                    _stop_process(process, must_stop, "T")
             exit_code = process.poll()
 
             if split_streams:
@@ -971,14 +1009,12 @@ def command_runner(
                 if stdout_destination is not None:
                     output_stdout = to_encoding(output_stdout, encoding, errors)
 
-            if must_stop["value"] == "T":
-                raise TimeoutExpired(
-                    process, timeout, _get_error_output(output_stdout, output_stderr)
-                )
-            if must_stop["value"] == "S":
-                raise StopOnInterrupt(_get_error_output(output_stdout, output_stderr))
-            if must_stop["value"] == "E":
-                raise must_stop["exception"]
+            _raise_if_stopped(
+                process,
+                timeout,
+                must_stop,
+                _get_error_output(output_stdout, output_stderr),
+            )
             if split_streams:
                 return exit_code, output_stdout, output_stderr
             return exit_code, output_stdout
@@ -1122,10 +1158,8 @@ def command_runner(
             running_process = None
             exit_code = -252
             output_stdout = "KeyboardInterrupted. Partial output\n{}".format(exc.output)
-            try:
-                kill_childs_mod(process.pid, itself=True, soft_kill=False)
-            except AttributeError:
-                pass
+            # Process may already be finished
+            _kill_process(process)
             if stdout_destination == "file" and output_stdout:
                 _stdout.write(output_stdout.encode(encoding, errors=errors))
             if stderr_destination == "file" and output_stderr:

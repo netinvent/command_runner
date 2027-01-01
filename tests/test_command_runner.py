@@ -746,7 +746,8 @@ def test_poller_stop_on_after_exit():
         process_callback=processes.append,
         stop_on=lambda: processes[0].poll() is not None,
     )
-    assert exit_code == -251, output
+    # Depends on whether stop_on answers before or after we noticed that the process is finished
+    assert exit_code in (0, -251), output
     assert output.rstrip().endswith("done"), output
 
 
@@ -938,53 +939,56 @@ def test_background_child_keeps_output_open():
                 assert output.rstrip().endswith("out"), msg
 
 
-def test_monitor_slow_stop_on():
+def test_slow_stop_on():
     """
     A slow or stuck stop_on must not prevent timeout from working, nor block once the command is finished
     It must still be honored when it answers while the command runs
     """
-    for command_duration, stop_on_duration, stop_on_result, timeout, expected in [
-        (0, 20, True, None, 0),
-        (0, 20, RuntimeError("Slow failure"), None, 0),
-        (30, 20, True, 2, -254),
-        (30, 2, True, None, -251),
-        (30, 2, True, 20, -251),
-        (30, 2, RuntimeError("Slow failure"), 20, -255),
-    ]:
-        release = threading.Event()
+    for method in methods:
+        for command_duration, stop_on_duration, stop_on_result, timeout, expected in [
+            (0, 20, True, None, 0),
+            (0, 20, RuntimeError("Slow failure"), None, 0),
+            (30, 20, True, 2, -254),
+            (30, 2, True, None, -251),
+            (30, 2, True, 20, -251),
+            (30, 2, RuntimeError("Slow failure"), 20, -255),
+            (30, 2, KeyboardInterrupt(), 20, -252),
+        ]:
+            release = threading.Event()
 
-        def slow_stop_on():
-            release.wait(stop_on_duration)
-            if isinstance(stop_on_result, Exception):
-                raise stop_on_result
-            return stop_on_result
+            def slow_stop_on():
+                release.wait(stop_on_duration)
+                if isinstance(stop_on_result, BaseException):
+                    raise stop_on_result
+                return stop_on_result
 
-        reset_elapsed_time()
-        exit_code, output = command_runner(
-            [
-                sys.executable,
-                "-c",
-                "import time; print('out', flush=True); time.sleep({})".format(
-                    command_duration
-                ),
-            ],
-            method="monitor",
-            stop_on=slow_stop_on,
-            timeout=timeout,
-        )
-        elapsed_time = get_elapsed_time()
-        release.set()
-        msg = "command={}s, stop_on={}s {}, timeout={}: exit_code={}, elapsed={}, output={}".format(
-            command_duration,
-            stop_on_duration,
-            stop_on_result,
-            timeout,
-            exit_code,
-            elapsed_time,
-            output,
-        )
-        assert exit_code == expected, msg
-        assert elapsed_time < 15, msg
+            reset_elapsed_time()
+            exit_code, output = command_runner(
+                [
+                    sys.executable,
+                    "-c",
+                    "import time; print('out', flush=True); time.sleep({})".format(
+                        command_duration
+                    ),
+                ],
+                method=method,
+                stop_on=slow_stop_on,
+                timeout=timeout,
+            )
+            elapsed_time = get_elapsed_time()
+            release.set()
+            msg = "method={}, command={}s, stop_on={}s {}, timeout={}: exit_code={}, elapsed={}, output={}".format(
+                method,
+                command_duration,
+                stop_on_duration,
+                stop_on_result,
+                timeout,
+                exit_code,
+                elapsed_time,
+                output,
+            )
+            assert exit_code == expected, msg
+            assert elapsed_time < 15, msg
 
 
 def test_bogus_arguments_do_not_launch_command():
@@ -1621,7 +1625,7 @@ if __name__ == "__main__":
     test_no_process_left_running()
     test_process_ends_while_killing_it()
     test_background_child_keeps_output_open()
-    test_monitor_slow_stop_on()
+    test_slow_stop_on()
     test_bogus_arguments_do_not_launch_command()
     test_process_callback()
     test_stream_callback()
