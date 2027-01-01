@@ -139,6 +139,7 @@ exit_code, output = command_runner('ping 127.0.0.1', timeout=30)
 
 When we instruct command_runner to stop a process (because of one of the requirements met, example timeouts), using `shell=True` will spawn a shell which will spawn the desired child process. Under MS Windows, there is no direct process tree, so we cannot easily kill the whole process tree.
 We fixed this by walking processes during runtime. The drawback is that orphaned processes cannot be identified this way.
+Those keep running, but `timeout` and `stop_on` still work when they keep the command's output open.
 
 ### Disabling logs / silencing
 

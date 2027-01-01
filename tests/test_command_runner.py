@@ -885,6 +885,108 @@ def test_process_ends_while_killing_it():
         psutil.Process.children = original_children
 
 
+def test_background_child_keeps_output_open():
+    """
+    timeout and stop_on must work when a background child still keeps our output open after its parent is finished
+    """
+    pid_file = "temp_background_child.test"
+    # Output needs to be given explicitly, or else it's not inherited on Windows
+    start_child = (
+        "import subprocess, sys; print('out', flush=True); "
+        "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(40)'], "
+        "stdout=sys.stdout, stderr=sys.stderr); "
+        "open('{}', 'w').write(str(child.pid))".format(pid_file)
+    )
+    # Same as above, but the command itself keeps running
+    start_child_and_wait = (
+        "import subprocess, sys, time; "
+        "subprocess.call([sys.executable, '-c', sys.argv[1]], stdout=sys.stdout, stderr=sys.stderr); "
+        "time.sleep(40)"
+    )
+
+    def child_started():
+        return os.path.isfile(pid_file) and os.path.getsize(pid_file) > 0
+
+    for method in methods:
+        for command, arguments, expected_exit_code in [
+            ([start_child], {"timeout": 5}, -254),
+            ([start_child_and_wait, start_child], {"timeout": 5}, -254),
+            ([start_child], {"timeout": 30, "stop_on": child_started}, -251),
+        ]:
+            reset_elapsed_time()
+            exit_code, output = command_runner(
+                [sys.executable, "-c"] + command, method=method, **arguments
+            )
+            elapsed_time = get_elapsed_time()
+            msg = "method={}, arguments={}, exit_code={}, output={}".format(
+                method, arguments, exit_code, output
+            )
+            try:
+                assert child_started(), msg
+                with open(pid_file, encoding="utf-8") as file_handle:
+                    psutil.Process(int(file_handle.read())).kill()
+            except psutil.NoSuchProcess:
+                pass
+            finally:
+                if os.path.isfile(pid_file):
+                    remove_file(pid_file)
+
+            assert exit_code == expected_exit_code, msg
+            assert elapsed_time < 20, msg
+            # monitor method cannot get partial output on Windows and older Python versions in that case
+            if method == "poller" or (os.name != "nt" and sys.version_info >= (3, 8)):
+                assert output.rstrip().endswith("out"), msg
+
+
+def test_monitor_slow_stop_on():
+    """
+    A slow or stuck stop_on must not prevent timeout from working, nor block once the command is finished
+    It must still be honored when it answers while the command runs
+    """
+    for command_duration, stop_on_duration, stop_on_result, timeout, expected in [
+        (0, 20, True, None, 0),
+        (0, 20, RuntimeError("Slow failure"), None, 0),
+        (30, 20, True, 2, -254),
+        (30, 2, True, None, -251),
+        (30, 2, True, 20, -251),
+        (30, 2, RuntimeError("Slow failure"), 20, -255),
+    ]:
+        release = threading.Event()
+
+        def slow_stop_on():
+            release.wait(stop_on_duration)
+            if isinstance(stop_on_result, Exception):
+                raise stop_on_result
+            return stop_on_result
+
+        reset_elapsed_time()
+        exit_code, output = command_runner(
+            [
+                sys.executable,
+                "-c",
+                "import time; print('out', flush=True); time.sleep({})".format(
+                    command_duration
+                ),
+            ],
+            method="monitor",
+            stop_on=slow_stop_on,
+            timeout=timeout,
+        )
+        elapsed_time = get_elapsed_time()
+        release.set()
+        msg = "command={}s, stop_on={}s {}, timeout={}: exit_code={}, elapsed={}, output={}".format(
+            command_duration,
+            stop_on_duration,
+            stop_on_result,
+            timeout,
+            exit_code,
+            elapsed_time,
+            output,
+        )
+        assert exit_code == expected, msg
+        assert elapsed_time < 15, msg
+
+
 def test_bogus_arguments_do_not_launch_command():
     """
     Invalid arguments must be refused before launching anything
@@ -1518,6 +1620,8 @@ if __name__ == "__main__":
     test_poller_binary_live_output()
     test_no_process_left_running()
     test_process_ends_while_killing_it()
+    test_background_child_keeps_output_open()
+    test_monitor_slow_stop_on()
     test_bogus_arguments_do_not_launch_command()
     test_process_callback()
     test_stream_callback()

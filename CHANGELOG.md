@@ -12,6 +12,16 @@
 - Fix command was left running when `stdout`/`stderr` callbacks, `stop_on`, `process_callback` or live output raised an exception
 - Fix `timeout` was not checked anymore in monitor mode once `stop_on` raised an exception. Now returns -255 like in poller mode
 - Fix command was launched in spite of an unknown `method` or `io_priority`
+- Fix uncaught `psutil.NoSuchProcess` when a command finished by itself while being stopped
+- Fix `method="poller"` and `live_output=True` only read about 20 lines per second when stdout or stderr was silent, and lost the remaining output on timeout
+- Fix `method="poller"` and `live_output=True` were slow with big outputs
+  - `stop_on` is now called every `check_interval` as documented, instead of after every line
+- Fix `method="poller"` returned -253 when `stop_on` became True just after the command finished. Now returns -251
+- Fix `live_output=True` with `encoding=False` failed when stderr was separate from stdout
+- Fix `method="monitor"` ignored `timeout` and `stop_on` when a background child kept the output open (#36)
+- Fix `method="monitor"` was blocked by a `stop_on` function that didn't return
+  - `timeout` now works regardless of `stop_on`
+  - Once the command is finished, its exit code is returned without waiting for `stop_on`
 
 # v1.5.2 - Leave the queues alone
 

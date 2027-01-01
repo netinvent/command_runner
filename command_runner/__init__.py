@@ -849,40 +849,48 @@ def command_runner(
         except KeyboardInterrupt:
             raise KbdInterruptGetOutput(_get_error_output(*__get_output()))
 
-    def _timeout_check_thread(
+    def _stop_monitored_process(
         process,  # type: Union[subprocess.Popen[str], subprocess.Popen]
-        timeout,  # type: int
-        must_stop,  # type dict
+        must_stop,  # type: dict
+        reason,  # type: str
+    ):
+        # type: (...) -> None
+        """
+        Always give the reason before killing, or else process may be seen as finished without knowing why
+        """
+        must_stop["value"] = reason
+        _kill_process(process)
+        must_stop["killed"] = True
+
+    def _stop_on_check_thread(
+        process,  # type: Union[subprocess.Popen[str], subprocess.Popen]
+        must_stop,  # type: dict
+        output_finished,  # type: threading.Event
     ):
         # type: (...) -> None
 
         """
-        We need to manually check the timeout for a process when working in process monitor mode
+        Check stop_on when working in process monitor mode
+        This needs its own thread, so a slow or stuck stop_on function cannot prevent timeout from working
+        Checks run until we have the whole output, since childs may still keep it open once the process is finished
         """
 
-        begin_time = datetime.now()
         while True:
-            if timeout and (datetime.now() - begin_time).total_seconds() > timeout:
-                kill_childs_mod(process.pid, itself=True, soft_kill=False)
-                must_stop["value"] = "T"  # T stands for TIMEOUT REACHED
-                break
             try:
-                stop_requested = stop_on and stop_on()
-            # Without this, the thread would end and timeout would not be checked anymore
+                stop_requested = stop_on()
             # pylint: disable=W0718 (broad-exception-caught)
             except BaseException as exc:
                 must_stop["exception"] = exc
-                must_stop["value"] = "E"  # E stands for EXCEPTION IN STOP_ON
-                _kill_process(process)
+                # E stands for EXCEPTION IN STOP_ON
+                _stop_monitored_process(process, must_stop, "E")
                 break
             if stop_requested:
-                kill_childs_mod(process.pid, itself=True, soft_kill=False)
-                must_stop["value"] = "S"  # S stands for STOP_ON RETURNED TRUE
+                # S stands for STOP_ON RETURNED TRUE
+                _stop_monitored_process(process, must_stop, "S")
                 break
-            if process.poll() is not None:
+            # We definitely need some wait time here or else we will overload CPU
+            if output_finished.wait(check_interval):
                 break
-            # We definitely need some sleep time here or else we will overload CPU
-            sleep(check_interval)
 
     def _monitor_process(
         process,  # type: Union[subprocess.Popen[str], subprocess.Popen]
@@ -892,59 +900,67 @@ def command_runner(
     ):
         # type: (...) -> Union[Tuple[int, Optional[str]], Tuple[int, Optional[str], Optional[str]]]
         """
-        Create a thread in order to enforce timeout or a stop_on condition
+        Enforce timeout, and create a thread in order to enforce a stop_on condition
         Get stdout output and return it
         """
 
-        # Shared mutable objects have proven to have race conditions with PyPy 3.7 (mutable object
-        # is changed in thread, but outer monitor function has still old mutable object state)
-        # Strangely, this happened only sometimes on github actions/ubuntu 20.04.3 & pypy 3.7
-        # Just make sure the thread is done before using mutable object
-        must_stop = {"value": False}
+        begin_time = monotonic()
+        must_stop = {"value": False, "killed": False}
+        output_finished = threading.Event()
 
-        thread = threading.Thread(
-            target=_timeout_check_thread,
-            args=(process, timeout, must_stop),
-        )
-        thread.daemon = True  # was setDaemon(True) which has been deprecated
-        thread.start()
+        # We never wait for this thread to finish, since stop_on may be stuck
+        if stop_on:
+            thread = threading.Thread(
+                target=_stop_on_check_thread,
+                args=(process, must_stop, output_finished),
+            )
+            thread.daemon = True  # was setDaemon(True) which has been deprecated
+            thread.start()
 
         heartbeat_thread(process, heartbeat)
 
         if encoding is False:
             output_stdout = output_stderr = b""
-            output_stdout_end = output_stderr_end = b""
         else:
             output_stdout = output_stderr = ""
-            output_stdout_end = output_stderr_end = ""
 
         try:
             # Don't use process.wait() since it may deadlock on old Python versions
-            # Also it won't allow communicate() to get incomplete output on timeouts
-            while process.poll() is None:
-                if must_stop["value"]:
-                    break
-                # We still need to use process.communicate() in this loop so we don't get stuck
-                # with poll() is not None even after process is finished, when using shell=True
-                # Behavior validated on python 3.7
+            # We need process.communicate() to have a timeout, since it only returns once every child which inherited
+            # our output is finished. No output is lost when calling it again after a timeout.
+            # Don't use check_interval here, since gathering partial output that often is slow with big outputs
+            last_try = False
+            while True:
+                wait_time = 0.5
+                if timeout and not must_stop["value"]:
+                    time_left = begin_time + timeout - monotonic()
+                    wait_time = max(0, min(wait_time, time_left))
                 try:
-                    output_stdout, output_stderr = process.communicate()
+                    output_stdout, output_stderr = process.communicate(
+                        timeout=wait_time
+                    )
+                    break
+                except TimeoutExpired as exc:
+                    # Process has been killed, but something still keeps output open, let's return what we have so far
+                    # Partial output is not available here on Windows and older Python versions
+                    if last_try:
+                        output_stdout = exc.output or output_stdout
+                        output_stderr = exc.stderr
+                        break
+                    last_try = must_stop["killed"]
                 # ValueError is raised on closed IO file
-                except (TimeoutExpired, ValueError):
-                    pass
+                except ValueError:
+                    if process.poll() is not None:
+                        break
+                    sleep(check_interval)
+                if (
+                    timeout
+                    and not must_stop["value"]
+                    and monotonic() - begin_time >= timeout
+                ):
+                    # T stands for TIMEOUT REACHED
+                    _stop_monitored_process(process, must_stop, "T")
             exit_code = process.poll()
-
-            try:
-                output_stdout_end, output_stderr_end = process.communicate()
-            except (TimeoutExpired, ValueError):
-                pass
-
-            # The first process.communicate() call is skipped when process finishes before the loop above
-            # In that case, output comes from the second process.communicate() call
-            if output_stdout_end and len(output_stdout_end) > 0:
-                output_stdout = output_stdout_end
-            if output_stderr_end and len(output_stderr_end) > 0:
-                output_stderr = output_stderr_end
 
             if split_streams:
                 if stdout_destination is not None:
@@ -954,12 +970,6 @@ def command_runner(
             else:
                 if stdout_destination is not None:
                     output_stdout = to_encoding(output_stdout, encoding, errors)
-
-            # On PyPy 3.7 only, we can have a race condition where we try to read the queue before
-            # the thread could write to it, failing to register a timeout.
-            # This workaround prevents reading the mutable object while the thread is still alive
-            while thread.is_alive():
-                sleep(check_interval)
 
             if must_stop["value"] == "T":
                 raise TimeoutExpired(
@@ -974,6 +984,9 @@ def command_runner(
             return exit_code, output_stdout
         except KeyboardInterrupt:
             raise KbdInterruptGetOutput(_get_error_output(output_stdout, output_stderr))
+        finally:
+            # Tell the thread to finish
+            output_finished.set()
 
     # After all the stuff above, here's finally the function main entry point
     output_stdout = output_stderr = None
